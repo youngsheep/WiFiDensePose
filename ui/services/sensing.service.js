@@ -9,8 +9,8 @@
  * emit simulated frames so the UI can clearly distinguish live vs. fallback data.
  */
 
-// Derive WebSocket URL from the page origin so it works on any port
-// (Docker :3000, native :8080, etc.)
+// Derive WebSocket URL from the page origin so it works on any port.
+// The /ws/sensing endpoint is available on the same HTTP port (3000).
 const _wsProto = (typeof window !== 'undefined' && window.location.protocol === 'https:') ? 'wss:' : 'ws:';
 const _wsHost  = (typeof window !== 'undefined' && window.location.host) ? window.location.host : 'localhost:3000';
 const SENSING_WS_URL = `${_wsProto}//${_wsHost}/ws/sensing`;
@@ -82,6 +82,11 @@ class SensingService {
   /** Get the RSSI sparkline history (array of floats). */
   getRssiHistory() {
     return [...this._rssiHistory];
+  }
+
+  /** Get per-node RSSI history (object keyed by node_id). */
+  getPerNodeRssiHistory() {
+    return { ...(this._perNodeRssiHistory || {}) };
   }
 
   /** Current connection state. */
@@ -324,6 +329,20 @@ class SensingService {
       this._rssiHistory.push(data.features.mean_rssi);
       if (this._rssiHistory.length > this._maxHistory) {
         this._rssiHistory.shift();
+      }
+    }
+
+    // Per-node RSSI tracking
+    if (!this._perNodeRssiHistory) this._perNodeRssiHistory = {};
+    if (data.node_features) {
+      for (const nf of data.node_features) {
+        if (!this._perNodeRssiHistory[nf.node_id]) {
+          this._perNodeRssiHistory[nf.node_id] = [];
+        }
+        this._perNodeRssiHistory[nf.node_id].push(nf.rssi_dbm);
+        if (this._perNodeRssiHistory[nf.node_id].length > this._maxHistory) {
+          this._perNodeRssiHistory[nf.node_id].shift();
+        }
       }
     }
 
