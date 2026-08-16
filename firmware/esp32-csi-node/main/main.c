@@ -16,16 +16,36 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
+#include "esp_app_desc.h"
 #include "sdkconfig.h"
 
 #include "csi_collector.h"
 #include "stream_sender.h"
 #include "nvs_config.h"
+#include "edge_processing.h"
+#include "ota_update.h"
+#include "power_mgmt.h"
+#include "wasm_runtime.h"
+#include "wasm_upload.h"
+#include "display_task.h"
+#include "mmwave_sensor.h"
+#include "swarm_bridge.h"
+#include "rv_radio_ops.h"          /* ADR-081 Layer 1 — Radio Abstraction Layer. */
+#include "adaptive_controller.h"   /* ADR-081 Layer 2 — Adaptive controller. */
+#ifdef CONFIG_CSI_MOCK_ENABLED
+#include "mock_csi.h"
+#endif
+
+#include "esp_timer.h"
 
 static const char *TAG = "main";
 
-/* Runtime configuration (loaded from NVS or Kconfig defaults). */
-static nvs_config_t s_cfg;
+/* ADR-040: WASM timer handle (calls on_timer at configurable interval). */
+static esp_timer_handle_t s_wasm_timer;
+
+/* Runtime configuration (loaded from NVS or Kconfig defaults).
+ * Global so other modules (wasm_upload.c) can access pubkey, etc. */
+nvs_config_t g_nvs_config;
 
 /* Event group bits */
 #define WIFI_CONNECTED_BIT BIT0
@@ -81,8 +101,8 @@ static void wifi_init_sta(void)
     };
 
     /* Copy runtime SSID/password from NVS config */
-    strncpy((char *)wifi_config.sta.ssid, s_cfg.wifi_ssid, sizeof(wifi_config.sta.ssid) - 1);
-    strncpy((char *)wifi_config.sta.password, s_cfg.wifi_password, sizeof(wifi_config.sta.password) - 1);
+    strncpy((char *)wifi_config.sta.ssid, g_nvs_config.wifi_ssid, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char *)wifi_config.sta.password, g_nvs_config.wifi_password, sizeof(wifi_config.sta.password) - 1);
 
     /* If password is empty, use open auth */
     if (strlen((char *)wifi_config.sta.password) == 0) {
@@ -93,7 +113,7 @@ static void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "WiFi STA initialized, connecting to SSID: %s", s_cfg.wifi_ssid);
+    ESP_LOGI(TAG, "WiFi STA initialized, connecting to SSID: %s", g_nvs_config.wifi_ssid);
 
     /* Wait for connection */
     EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
@@ -118,31 +138,192 @@ void app_main(void)
     ESP_ERROR_CHECK(ret);
 
     /* Load runtime config (NVS overrides Kconfig defaults) */
-    nvs_config_load(&s_cfg);
+    nvs_config_load(&g_nvs_config);
 
-    ESP_LOGI(TAG, "ESP32-S3 CSI Node (ADR-018) — Node ID: %d", s_cfg.node_id);
+    const esp_app_desc_t *app_desc = esp_app_get_description();
+    ESP_LOGI(TAG, "ESP32-S3 CSI Node (ADR-018) — v%s — Node ID: %d",
+             app_desc->version, g_nvs_config.node_id);
 
-    /* Initialize WiFi STA */
+    /* Initialize WiFi STA (skip entirely under QEMU mock — no RF hardware) */
+#ifndef CONFIG_CSI_MOCK_SKIP_WIFI_CONNECT
     wifi_init_sta();
+#else
+    ESP_LOGI(TAG, "Mock CSI mode: skipping WiFi init (CONFIG_CSI_MOCK_SKIP_WIFI_CONNECT)");
+#endif
 
     /* Initialize UDP sender with runtime target */
-    if (stream_sender_init_with(s_cfg.target_ip, s_cfg.target_port) != 0) {
+#ifdef CONFIG_CSI_MOCK_SKIP_WIFI_CONNECT
+    ESP_LOGI(TAG, "Mock CSI mode: skipping UDP sender init (no network)");
+#else
+    if (stream_sender_init_with(g_nvs_config.target_ip, g_nvs_config.target_port) != 0) {
         ESP_LOGE(TAG, "Failed to initialize UDP sender");
         return;
     }
+#endif
 
     /* Initialize CSI collection */
+#ifdef CONFIG_CSI_MOCK_ENABLED
+    /* ADR-061: Start mock CSI generator (replaces real WiFi CSI in QEMU) */
+    esp_err_t mock_ret = mock_csi_init(CONFIG_CSI_MOCK_SCENARIO);
+    if (mock_ret != ESP_OK) {
+        ESP_LOGE(TAG, "Mock CSI init failed: %s", esp_err_to_name(mock_ret));
+    } else {
+        ESP_LOGI(TAG, "Mock CSI active (scenario=%d)", CONFIG_CSI_MOCK_SCENARIO);
+    }
+#else
     csi_collector_init();
 
-    /* Apply MAC address filter if configured (Issue #98) */
-    if (s_cfg.filter_mac_enabled) {
-        csi_collector_set_filter_mac(s_cfg.filter_mac);
-    } else {
-        ESP_LOGI(TAG, "No MAC filter — accepting CSI from all transmitters");
+    /* ADR-073: Start multi-frequency channel hopping if configured in NVS. */
+    if (g_nvs_config.channel_hop_count > 1) {
+        ESP_LOGI(TAG, "Starting channel hopping: %u channels, dwell=%lu ms",
+                 (unsigned)g_nvs_config.channel_hop_count,
+                 (unsigned long)g_nvs_config.dwell_ms);
+        csi_collector_set_hop_table(
+            g_nvs_config.channel_list,
+            g_nvs_config.channel_hop_count,
+            g_nvs_config.dwell_ms);
+    }
+#endif
+
+    /* ADR-039: Initialize edge processing pipeline. */
+    edge_config_t edge_cfg = {
+        .tier              = g_nvs_config.edge_tier,
+        .presence_thresh   = g_nvs_config.presence_thresh,
+        .fall_thresh       = g_nvs_config.fall_thresh,
+        .vital_window      = g_nvs_config.vital_window,
+        .vital_interval_ms = g_nvs_config.vital_interval_ms,
+        .top_k_count       = g_nvs_config.top_k_count,
+        .power_duty        = g_nvs_config.power_duty,
+    };
+    esp_err_t edge_ret = edge_processing_init(&edge_cfg);
+    if (edge_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Edge processing init failed: %s (continuing without edge DSP)",
+                 esp_err_to_name(edge_ret));
     }
 
-    ESP_LOGI(TAG, "CSI streaming active → %s:%d",
-             s_cfg.target_ip, s_cfg.target_port);
+    /* Initialize OTA update HTTP server (requires network). */
+    httpd_handle_t ota_server = NULL;
+#ifndef CONFIG_CSI_MOCK_SKIP_WIFI_CONNECT
+    esp_err_t ota_ret = ota_update_init_ex(&ota_server);
+    if (ota_ret != ESP_OK) {
+        ESP_LOGW(TAG, "OTA server init failed: %s", esp_err_to_name(ota_ret));
+    }
+#else
+    esp_err_t ota_ret = ESP_ERR_NOT_SUPPORTED;
+    ESP_LOGI(TAG, "Mock CSI mode: skipping OTA server (no network)");
+#endif
+
+    /* ADR-040: Initialize WASM programmable sensing runtime. */
+    esp_err_t wasm_ret = wasm_runtime_init();
+    if (wasm_ret != ESP_OK) {
+        ESP_LOGW(TAG, "WASM runtime init failed: %s", esp_err_to_name(wasm_ret));
+    } else {
+        /* Register WASM upload endpoints on the OTA HTTP server. */
+        if (ota_server != NULL) {
+            wasm_upload_register(ota_server);
+        }
+
+        /* Start periodic timer for wasm_runtime_on_timer(). */
+        esp_timer_create_args_t timer_args = {
+            .callback = (void (*)(void *))wasm_runtime_on_timer,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "wasm_timer",
+        };
+        esp_err_t timer_ret = esp_timer_create(&timer_args, &s_wasm_timer);
+        if (timer_ret == ESP_OK) {
+#ifdef CONFIG_WASM_TIMER_INTERVAL_MS
+            uint64_t interval_us = (uint64_t)CONFIG_WASM_TIMER_INTERVAL_MS * 1000ULL;
+#else
+            uint64_t interval_us = 1000000ULL;  /* Default: 1 second. */
+#endif
+            esp_timer_start_periodic(s_wasm_timer, interval_us);
+            ESP_LOGI(TAG, "WASM on_timer() periodic: %llu ms",
+                     (unsigned long long)(interval_us / 1000));
+        } else {
+            ESP_LOGW(TAG, "WASM timer create failed: %s", esp_err_to_name(timer_ret));
+        }
+    }
+
+    /* ADR-063: Initialize mmWave sensor (auto-detect on UART). */
+    esp_err_t mmwave_ret = mmwave_sensor_init(-1, -1);  /* -1 = use default GPIO pins */
+    if (mmwave_ret == ESP_OK) {
+        mmwave_state_t mw;
+        if (mmwave_sensor_get_state(&mw)) {
+            ESP_LOGI(TAG, "mmWave sensor: %s (caps=0x%04x)",
+                     mmwave_type_name(mw.type), mw.capabilities);
+        }
+    } else {
+        ESP_LOGI(TAG, "No mmWave sensor detected (CSI-only mode)");
+    }
+
+    /* ADR-066: Initialize swarm bridge to Cognitum Seed (if configured). */
+    esp_err_t swarm_ret = ESP_ERR_INVALID_ARG;
+#ifndef CONFIG_CSI_MOCK_SKIP_WIFI_CONNECT
+    if (g_nvs_config.seed_url[0] != '\0') {
+        swarm_config_t swarm_cfg = {
+            .heartbeat_sec = g_nvs_config.swarm_heartbeat_sec,
+            .ingest_sec    = g_nvs_config.swarm_ingest_sec,
+            .enabled       = 1,
+        };
+        strncpy(swarm_cfg.seed_url, g_nvs_config.seed_url, sizeof(swarm_cfg.seed_url) - 1);
+        strncpy(swarm_cfg.seed_token, g_nvs_config.seed_token, sizeof(swarm_cfg.seed_token) - 1);
+        strncpy(swarm_cfg.zone_name, g_nvs_config.zone_name, sizeof(swarm_cfg.zone_name) - 1);
+        swarm_ret = swarm_bridge_init(&swarm_cfg, csi_collector_get_node_id());
+        if (swarm_ret != ESP_OK) {
+            ESP_LOGW(TAG, "Swarm bridge init failed: %s", esp_err_to_name(swarm_ret));
+        }
+    } else {
+        ESP_LOGI(TAG, "Swarm bridge disabled (no seed_url configured)");
+    }
+#else
+    ESP_LOGI(TAG, "Mock CSI mode: skipping swarm bridge");
+#endif
+
+    /* ADR-081 Layer 1: register the active radio ops binding.
+     * - Real hardware: ESP32 binding wrapping csi_collector + esp_wifi.
+     * - QEMU / offline: mock binding wrapping mock_csi.c.
+     * Either way, the layers above (adaptive controller, mesh plane,
+     * feature extraction) address the radio through the same vtable —
+     * this is the portability acceptance test in ADR-081. */
+#ifdef CONFIG_CSI_MOCK_ENABLED
+    rv_radio_ops_mock_register();
+#else
+    rv_radio_ops_esp32_register();
+#endif
+    const rv_radio_ops_t *radio_ops = rv_radio_ops_get();
+    if (radio_ops != NULL && radio_ops->init != NULL) {
+        radio_ops->init();
+    }
+
+    /* ADR-081 Layer 2: start the adaptive controller. NULL config → use
+     * Kconfig defaults. Default policy is conservative: no channel
+     * switching, no role change. Operators opt in via menuconfig. */
+    esp_err_t adapt_ret = adaptive_controller_init(NULL);
+    if (adapt_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Adaptive controller init failed: %s",
+                 esp_err_to_name(adapt_ret));
+    }
+
+    /* Initialize power management. */
+    power_mgmt_init(g_nvs_config.power_duty);
+
+    /* ADR-045: Start AMOLED display task (gracefully skips if no display). */
+#ifdef CONFIG_DISPLAY_ENABLE
+    esp_err_t disp_ret = display_task_start();
+    if (disp_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Display init returned: %s", esp_err_to_name(disp_ret));
+    }
+#endif
+
+    ESP_LOGI(TAG, "CSI streaming active → %s:%d (edge_tier=%u, OTA=%s, WASM=%s, mmWave=%s, swarm=%s, adapt=%s)",
+             g_nvs_config.target_ip, g_nvs_config.target_port,
+             g_nvs_config.edge_tier,
+             (ota_ret == ESP_OK) ? "ready" : "off",
+             (wasm_ret == ESP_OK) ? "ready" : "off",
+             (mmwave_ret == ESP_OK) ? "active" : "off",
+             (swarm_ret == ESP_OK) ? g_nvs_config.seed_url : "off",
+             (adapt_ret == ESP_OK) ? "on" : "off");
 
     /* Main loop — keep alive */
     while (1) {

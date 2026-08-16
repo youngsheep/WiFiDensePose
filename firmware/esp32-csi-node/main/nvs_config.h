@@ -36,9 +36,32 @@ typedef struct {
     uint8_t  tdm_slot_index;                  /**< This node's TDM slot index (0-based). */
     uint8_t  tdm_node_count;                  /**< Total nodes in the TDM schedule. */
 
-    /* MAC address filter for CSI source selection (Issue #98) */
-    uint8_t  filter_mac[6];                   /**< Transmitter MAC to accept (all zeros = no filter). */
-    uint8_t  filter_mac_enabled;              /**< 1 = filter active, 0 = accept all. */
+    /* ADR-039: Edge intelligence configuration */
+    uint8_t  edge_tier;                       /**< Processing tier (0=raw, 1=basic, 2=full). */
+    float    presence_thresh;                 /**< Presence threshold (0 = auto-calibrate). */
+    float    fall_thresh;                     /**< Fall detection threshold (rad/s^2). */
+    uint16_t vital_window;                    /**< Phase history window for BPM. */
+    uint16_t vital_interval_ms;              /**< Vitals packet interval (ms). */
+    uint8_t  top_k_count;                    /**< Number of top subcarriers to track. */
+    uint8_t  power_duty;                     /**< Power duty cycle (10-100%). */
+
+    /* ADR-040: WASM programmable sensing configuration */
+    uint8_t  wasm_max_modules;               /**< Max concurrent WASM modules (1-8). */
+    uint8_t  wasm_verify;                    /**< Require Ed25519 signature for uploads. */
+    uint8_t  wasm_pubkey[32];               /**< Ed25519 public key for WASM signature. */
+    uint8_t  wasm_pubkey_valid;             /**< 1 if pubkey was loaded from NVS. */
+
+    /* ADR-060: Channel override and MAC address filtering */
+    uint8_t  csi_channel;                    /**< Explicit CSI channel override (0 = auto-detect). */
+    uint8_t  filter_mac[6];                  /**< MAC address to filter CSI frames. */
+    uint8_t  filter_mac_set;                 /**< 1 if filter_mac was loaded from NVS. */
+
+    /* ADR-066: Swarm bridge configuration */
+    char     seed_url[64];                /**< Cognitum Seed base URL (empty = disabled). */
+    char     seed_token[64];             /**< Seed Bearer token (from pairing). */
+    char     zone_name[16];              /**< Zone name for this node (e.g. "lobby"). */
+    uint16_t swarm_heartbeat_sec;        /**< Heartbeat interval (seconds, default 30). */
+    uint16_t swarm_ingest_sec;           /**< Vector ingest interval (seconds, default 5). */
 } nvs_config_t;
 
 /**

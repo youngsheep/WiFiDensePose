@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "esp_err.h"
 #include "esp_wifi_types.h"
 
 /** ADR-018 magic number. */
@@ -22,9 +23,6 @@
 /** Maximum number of channels in the hop table (ADR-029). */
 #define CSI_HOP_CHANNELS_MAX 6
 
-/** Length of a MAC address in bytes. */
-#define CSI_MAC_LEN 6
-
 /**
  * Initialize CSI collection.
  * Registers the WiFi CSI callback.
@@ -32,17 +30,16 @@
 void csi_collector_init(void);
 
 /**
- * Set a MAC address filter for CSI collection.
+ * Get the runtime node_id captured at csi_collector_init().
  *
- * When set, only CSI frames from the specified transmitter MAC are processed;
- * all others are silently dropped. This prevents signal mixing in multi-AP
- * environments.
+ * This is a defensive copy of g_nvs_config.node_id taken at init time. Other
+ * modules (edge_processing, wasm_runtime, display_ui) should prefer this
+ * accessor over reading g_nvs_config.node_id directly, because the global
+ * struct can be clobbered by memory corruption (see #232, #375, #385, #390).
  *
- * Pass NULL to disable filtering (accept CSI from all transmitters).
- *
- * @param mac  6-byte MAC address to accept, or NULL to disable filtering.
+ * @return Node ID (0-255) as loaded from NVS or Kconfig default at boot.
  */
-void csi_collector_set_filter_mac(const uint8_t *mac);
+uint8_t csi_collector_get_node_id(void);
 
 /**
  * Serialize CSI data into ADR-018 binary frame format.
@@ -96,5 +93,24 @@ void csi_collector_start_hop_timer(void);
  *       null-data frame as a placeholder.
  */
 esp_err_t csi_inject_ndp_frame(void);
+
+/**
+ * Get the recent CSI callback rate (per second).
+ *
+ * Computed as a sliding 1-second window over the internal s_cb_count
+ * counter. Used by the ADR-081 radio abstraction layer to fill the
+ * pkt_yield_per_sec field of rv_radio_health_t.
+ *
+ * @return Callbacks observed in the trailing ~1 second.
+ */
+uint16_t csi_collector_get_pkt_yield_per_sec(void);
+
+/**
+ * Get the cumulative UDP send-failure counter since boot.
+ *
+ * @return Number of stream_sender_send() failures recorded by the
+ *         CSI callback path.
+ */
+uint16_t csi_collector_get_send_fail_count(void);
 
 #endif /* CSI_COLLECTOR_H */
